@@ -39,6 +39,15 @@ class TestDecodeFrame:
             # Speed may or may not resolve depending on subtype
             pass  # Just ensure no crash
 
+    def test_supersonic_speed_uses_4_knot_steps(self):
+        """Subtype 2 has the same layout as subtype 1, in steps of 4 knots."""
+        slow = decode_frame("8D40621D99012D32200000429FBC")
+        fast = decode_frame("8D40621D9A012D32200000D9E4AC")
+        assert slow.crc_ok and fast.crc_ok
+        assert slow.speed == 500
+        assert fast.speed == 2000
+        assert fast.heading == slow.heading
+
     def test_velocity_tc19(self):
         frame = decode_frame("8D485020994409940838175B284F")
         assert frame.tc == 19

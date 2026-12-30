@@ -13,7 +13,7 @@ class TestAltitudeDecoding:
     POSITION_FRAMES = [
         "8D4840D658B985F093C509702AFA",  # even
         "8D4840D658B9866F939CE8702C8B",  # odd
-        "8D40621D58C07B3B14EA0DC83441",
+        "8D40621D58C382D690C8AC2863A7",  # 38000 ft
         "8D49D30058B98AF0B4BF40702E38",
         "8D49D30058B98EF0B5CE50702F2A",
     ]
@@ -81,3 +81,23 @@ class TestAltitudeDecoding:
                 assert frame.cpr_lon is not None, f"cpr_lon missing: {hex_frame}"
                 assert 0 <= frame.cpr_lat < 131072
                 assert 0 <= frame.cpr_lon < 131072
+
+    def test_decode_altitude_gillham(self):
+        """Q=0 altitudes use the 100-ft Gillham code. Values agree with pyModeS."""
+        known = {
+            0x080: -1200, 0x200: -1000, 0x20A: 0, 0x248: 5000,
+            0x928: 12300, 0x661: 35000, 0x643: 38000, 0x084: 126700,
+        }
+        for code, feet in known.items():
+            assert _decode_altitude(code) == feet, hex(code)
+
+    def test_decode_altitude_gillham_covers_every_100_ft(self):
+        """Every 100-ft step from -1200 to 126700 ft has exactly one code."""
+        codes = [c for c in range(4096) if not c >> 4 & 1]
+        feet = [a for a in map(_decode_altitude, codes) if a is not None]
+        assert sorted(feet) == list(range(-1200, 126701, 100))
+
+    def test_gillham_altitude_in_a_frame(self):
+        frame = decode_frame("8D40621D58643001020304A47406")
+        assert frame.crc_ok
+        assert frame.altitude == 38000
