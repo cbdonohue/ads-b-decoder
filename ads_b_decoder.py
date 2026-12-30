@@ -154,97 +154,56 @@ def _decode_identification(frame: ADSBFrame, me: bytes) -> None:
     frame.callsign = "".join(chars).strip("_# ")
 
 
-def _decode_altitude(ac13: int) -> Optional[int]:
+def _decode_altitude(ac12: int) -> Optional[int]:
     """
-    Decode 13-bit Gillham-coded (Mode C) altitude.
+    Decode the 12-bit altitude code of an airborne position message.
 
-    Returns altitude in feet, or None if the encoding is invalid.
+    Returns altitude in feet, or None if it is missing or invalid.
     """
-    if ac13 == 0:
+    if ac12 == 0:
         return None
 
-    # Check the Q-bit (bit 4 from LSB, i.e. bit index 4 of AC13)
-    q_bit = (ac13 >> 4) & 1
-    if q_bit:
-        # Q=1: altitude = N * 25 - 1000  where N is the remaining 11 bits
-        n = ((ac13 & 0x1F80) >> 2) | (ac13 & 0x3F)
-        # Remove the Q bit from bit position 4
-        n = ((ac13 & 0x1FE0) >> 1) | (ac13 & 0x000F)
+    if (ac12 >> 4) & 1:
+        # Q=1: 25 ft steps, N is the other 11 bits
+        n = ((ac12 & 0xFE0) >> 1) | (ac12 & 0x00F)
         return n * 25 - 1000
-    else:
-        # Q=0: Gillham (Mode C) encoding
-        return _gillham_to_feet(ac13)
+    return _gillham_to_feet(ac12)
 
 
-def _gillham_to_feet(ac13: int) -> Optional[int]:
-    """Decode Q=0 (Gillham) 13-bit altitude code to feet."""
-    # Gray code decode helpers
-    def gray_to_bin(n: int) -> int:
-        mask = n >> 1
-        while mask:
-            n ^= mask
-            mask >>= 1
-        return n
+def _gillham_to_feet(ac12: int) -> Optional[int]:
+    """
+    Decode a Q=0 (Gillham, Mode C) altitude code to feet, in 100 ft steps.
 
-    # Split into C1 A1 C2 A2 C4 A4 B1 B2 D2 B4 _ (with M bit removed)
-    # Bit layout of AC13 (MSB first, 1-indexed):
-    #   C1(13) A1(12) C2(11) A2(10) C4(9) A4(8) B1(7) B2(6) D2(5) B4(4) [Q=0] C1'(2) A1'(1)
-    # Simplified: re-arrange per ICAO Annex 10 Table 3-3
-    C1 = (ac13 >> 12) & 1
-    A1 = (ac13 >> 11) & 1
-    C2 = (ac13 >> 10) & 1
-    A2 = (ac13 >> 9) & 1
-    C4 = (ac13 >> 8) & 1
-    A4 = (ac13 >> 7) & 1
-    B1 = (ac13 >> 6) & 1
-    B2 = (ac13 >> 5) & 1
-    D2 = (ac13 >> 4) & 1  # bit 4; Q-bit is 0 here
-    B4 = (ac13 >> 3) & 1
+    Bits, most significant first: C1 A1 C2 A2 C4 A4 B1 Q B2 D2 B4 D4
+    """
+    def gray_to_bin(*bits: int) -> int:
+        value = last = 0
+        for bit in bits:
+            last ^= bit
+            value = (value << 1) | last
+        return value
 
-    C_gray = (C1 << 2) | (C2 << 1) | C4
-    A_gray = (A1 << 2) | (A2 << 1) | A4
-    B_gray = (B1 << 2) | (B2 << 1) | B4
+    c1, a1, c2, a2, c4, a4, b1, _q, b2, d2, b4, d4 = (
+        (ac12 >> shift) & 1 for shift in range(11, -1, -1)
+    )
+    n500 = gray_to_bin(d2, d4, a1, a2, a4, b1, b2, b4)
+    n100 = gray_to_bin(c1, c2, c4)
 
-    C500 = gray_to_bin(C_gray)
-    A500 = gray_to_bin(A_gray)
-    B500 = gray_to_bin(B_gray)
-
-    if C500 == 0 or C500 == 5 or C500 == 6:
+    if n100 in (0, 5, 6):
         return None
-    if C500 == 7:
-        C500 = 5
-    if A500 == 0:
-        return None
-
-    # Convert to 500-ft increment index
-    n500 = (A500 * 3 + C500) - 13
-    if B500 & 1:
-        n500 = -(n500 + 1)
-
-    # 500 ft → actual altitude
-    alt = n500 * 500
-    if D2:
-        alt += 250
-    return alt
+    if n100 == 7:
+        n100 = 5
+    if n500 & 1:
+        n100 = 6 - n100  # the 100 ft count runs backwards in odd 500 ft steps
+    return n500 * 500 + n100 * 100 - 1300
 
 
 def _decode_airborne_position(frame: ADSBFrame, me: bytes) -> None:
     """TC 9–18: Airborne position."""
-    # Altitude (bits 9–20 of ME, 12-bit AC field, but actually 13 bits in DF17)
     # ME byte layout: [TC:5][SS:2][SAF:1][ALT:12][T:1][F:1][LAT-CPR:17][LON-CPR:17]
     b0, b1, b2, b3, b4, b5, b6 = me
 
-    alt_raw = ((b1 & 0xFF) << 4) | ((b2 & 0xF0) >> 4)
-    # 12-bit alt field; Q-bit is bit 4 (0-indexed from LSB)
-    q_bit = (alt_raw >> 4) & 1
-    if q_bit:
-        n = ((alt_raw & 0xFE0) >> 1) | (alt_raw & 0x0F)
-        frame.altitude = n * 25 - 1000
-    else:
-        # Gillham: pad to 13 bits (SAF flag becomes C1')
-        saf = (b1 >> 5) & 1  # surveillance alert flag sometimes doubles as C1'
-        ac13 = (alt_raw << 1) | 0  # simplified — treat as-is
-        frame.altitude = _gillham_to_feet(alt_raw | ((b1 & 0x20) << 7))
+    frame.altitude = _decode_altitude((b1 << 4) | (b2 >> 4))
 
     # T-bit and F-bit
     t_bit = (b2 >> 3) & 1  # UTC sync flag
@@ -278,8 +237,8 @@ def _decode_velocity(frame: ADSBFrame, me: bytes) -> None:
         v_ns = ((b3 & 0x7F) << 3) | ((b4 & 0xE0) >> 5)
 
         if v_ew and v_ns:
-            v_ew_val = (v_ew - 1) * (10 if subtype == 2 else 1)
-            v_ns_val = (v_ns - 1) * (10 if subtype == 2 else 1)
+            v_ew_val = (v_ew - 1) * (4 if subtype == 2 else 1)
+            v_ns_val = (v_ns - 1) * (4 if subtype == 2 else 1)
             if dir_ew:
                 v_ew_val = -v_ew_val
             if dir_ns:
